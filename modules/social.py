@@ -605,6 +605,7 @@ async def _deep_twitter_caravo(brand: str, name: str, handle_hint: str = None) -
     # intentional: we'd rather over-warn than silently claim Co-Star has no
     # presence when the API was just rate-limited.
     api_errors: list[str] = []
+    discontinued = False
 
     async def _check_handle(client, handle):
         """Check a single handle via TwitterAPI.io.
@@ -619,12 +620,20 @@ async def _deep_twitter_caravo(brand: str, name: str, handle_hint: str = None) -
             check `api_errors` to decide whether a "not found" conclusion
             is trustworthy.
         """
+        nonlocal discontinued
         try:
             resp = await client.get(
                 "https://api.twitterapi.io/twitter/user/info",
                 headers={"X-API-Key": twitterapi_key},
                 params={"userName": handle},
             )
+            if resp.status_code == 410:
+                try:
+                    body = resp.json()
+                except ValueError:
+                    return None
+                discontinued = isinstance(body, dict) and body.get("code") == "service_discontinued"
+                return None
             if resp.status_code in (429, 401, 403):
                 api_errors.append(f"http_{resp.status_code}")
                 return None
@@ -693,16 +702,20 @@ async def _deep_twitter_caravo(brand: str, name: str, handle_hint: str = None) -
             # Round 1: try enumerated handles (up to 5, <3s each)
             for handle in handles_to_try[:5]:
                 prof = await _check_handle(client, handle)
+                if discontinued:
+                    break
                 if prof:
                     candidates.append(prof)
 
             # Round 2: if no candidates found, use Brave Search to find handle
-            if not candidates:
+            if not candidates and not discontinued:
                 try:
                     from .web_search import brave_find_twitter
                     brave_handle = await brave_find_twitter(brand, name, domain="")
                     if brave_handle and brave_handle not in [h.lower() for h in handles_to_try[:5]]:
                         prof = await _check_handle(client, brave_handle)
+                        if discontinued and not handle_hint:
+                            handle_hint = brave_handle
                         if prof:
                             candidates.append(prof)
                 except Exception:
@@ -727,6 +740,11 @@ async def _deep_twitter_caravo(brand: str, name: str, handle_hint: str = None) -
                 "listed_count": 0,
             }
             result["note"] = "✅ via TwitterAPI.io"
+
+            if discontinued:
+                result["api_status"] = "degraded"
+                result["note"] = "TwitterAPI.io 已停服，仅保留已获取的账号资料，未查询热门帖子。"
+                return result
 
             # Fetch top tweets for the winning account
             try:
@@ -776,7 +794,11 @@ async def _deep_twitter_caravo(brand: str, name: str, handle_hint: str = None) -
             result["followers"] = followers
             # If TwitterAPI.io had errors, say so — user should know follower
             # count couldn't be verified against the source of truth.
-            if api_errors and not followers:
+            if discontinued:
+                result["api_status"] = "brave_fallback" if followers else "degraded"
+                result["note"] = ("TwitterAPI.io 已停服，粉丝数来自 Brave Search。"
+                                  if followers else "TwitterAPI.io 已停服，无法核实粉丝数。")
+            elif api_errors and not followers:
                 result["note"] = f"⚠️ TwitterAPI.io 返回错误（{api_errors[0]}），账号存在但粉丝数未抓到。可重试或查看 api_status"
                 result["api_status"] = "degraded"
             elif followers:
@@ -791,7 +813,10 @@ async def _deep_twitter_caravo(brand: str, name: str, handle_hint: str = None) -
             # If every TwitterAPI.io probe errored at the transport/API layer,
             # we can't conclude the account doesn't exist — it might be
             # @costarastrology (1M+ followers) that we just couldn't reach.
-            if api_errors and twitterapi_key:
+            if discontinued:
+                result["api_status"] = "api_error"
+                result["note"] = "TwitterAPI.io 已停服，无法判断账号是否存在。"
+            elif api_errors and twitterapi_key:
                 err_sample = api_errors[0]
                 result["note"] = (
                     f"⚠️ 未能可靠检测 — TwitterAPI.io 全部请求失败（{err_sample}，"
@@ -803,7 +828,7 @@ async def _deep_twitter_caravo(brand: str, name: str, handle_hint: str = None) -
                 result["note"] = f"未找到 Twitter 账号（尝试了 {tried_str}）"
                 result["api_status"] = "not_found"
         result["key_posts_framework"] = {
-            "note": "🔍 需 API 充值或手动补充",
+            "note": "TwitterAPI.io 已停服，需手动补充" if discontinued else "🔍 需 API 充值或手动补充",
             "needed_data": [
                 "Launch 帖子详情（Views/Likes/Retweets/Quotes/Replies/Bookmarks）",
                 "最高互动帖子 Top 5",
